@@ -21,6 +21,23 @@ from src.models.transformation import TransformType
 from src.parsers.book_converter import BookConverter
 from src.plugins.base import PluginManager
 
+#: Why a run asked to change only some of the cast is turned away.
+#:
+#: The selection reached the model as a line in its instructions and nowhere
+#: else. Every step after the model -- the gendered-term map, the pronoun net,
+#: the titles a swap derives from who is married -- ran over the whole book as
+#: it does for a whole cast. Asked to change Elizabeth Bennet alone, 1.2.0
+#: changed all twenty-four characters in the sample, opened the book on "a
+#: single woman in possession of a good fortune", and printed "Success" with
+#: 580 of 580 gender words changed. A wrong book that says it is right is
+#: worse than no book, so until changing one character is built to be checked,
+#: it is refused.
+SELECTION_IS_OFF = (
+    "Changing only some characters is switched off in this version. It asked the model "
+    "to leave the others alone, then changed every character anyway and reported "
+    "success. Leave out --characters to change the whole cast."
+)
+
 
 def run_problems(result: dict) -> list[str]:
     """What a person has to know before trusting a finished book.
@@ -647,6 +664,12 @@ class Application:
             Processing results
         """
         self.logger.info(f"Processing book: {file_path}")
+
+        if selected_characters:
+            # Refused before the book is parsed or a token is spent. See
+            # SELECTION_IS_OFF for what this did when it was let through.
+            self.logger.error(SELECTION_IS_OFF)
+            return {"success": False, "error": SELECTION_IS_OFF}
 
         try:
             # Parse the book
