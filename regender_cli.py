@@ -108,12 +108,10 @@ async def process_book(args):
         if args.characters:
             # Parse comma-separated list
             selected_characters = [name.strip() for name in args.characters.split(",")]
-            print(f"  Selective transformation for: {', '.join(selected_characters)}")
         elif args.characters_file:
             # Read from file
             with open(args.characters_file) as f:
                 selected_characters = [line.strip() for line in f if line.strip()]
-            print(f"  Selective transformation for {len(selected_characters)} characters from file")
 
         # Parse name map if provided
         name_map = None
@@ -300,12 +298,12 @@ async def async_main():
     # Selective transformation options
     parser.add_argument(
         "--characters",
-        help="Comma-separated list of character names to transform (e.g., 'Dr. Jekyll,Mr. Hyde')",
+        help="Switched off in this version: it changed every character, not only these",
     )
 
     parser.add_argument(
         "--characters-file",
-        help="Path to file containing character names to transform (one per line)",
+        help="Switched off in this version, as --characters is",
     )
 
     parser.add_argument(

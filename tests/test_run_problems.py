@@ -239,3 +239,89 @@ class TestTheExitStatusIsItsOwn:
             parser.parse_args(["--no-such-flag"])
         assert wrong.value.code == 2
         assert regender_cli.EXIT_FINISHED_WITH_PROBLEMS not in (0, 1, 2)
+
+
+class TestChangingOnlySomeCharactersIsRefused:
+    """Seen on 1.2.0: asked to change Elizabeth Bennet alone, it changed everyone.
+
+    The selection reached the model's instructions and nothing after them, so
+    the whole book was swapped and the run said "Success". Until one character
+    can be changed and the result checked, the request is turned away before
+    anything is parsed or spent.
+    """
+
+    def test_the_run_stops_before_it_reads_the_book(self, app_with_mock, tmp_path):
+        from src.app import SELECTION_IS_OFF
+
+        out = tmp_path / "out.json"
+        result = asyncio.run(
+            app_with_mock.process_book(
+                file_path="a book that is never opened.txt",
+                transform_type="gender_swap",
+                output_path=str(out),
+                selected_characters=["Elizabeth Bennet"],
+            )
+        )
+        assert result == {"success": False, "error": SELECTION_IS_OFF}
+        assert not out.exists()
+        assert list(tmp_path.iterdir()) == [], "something was written for a run that was refused"
+
+    def test_the_model_is_never_asked(self, app_with_mock, simple_story_path, tmp_path):
+        provider = app_with_mock.context.get_service("llm_provider")
+        before = getattr(provider.complete, "call_count", 0)
+        asyncio.run(
+            app_with_mock.process_book(
+                file_path=simple_story_path,
+                transform_type="gender_swap",
+                output_path=str(tmp_path / "out.json"),
+                selected_characters=["James"],
+            )
+        )
+        assert getattr(provider.complete, "call_count", 0) == before
+
+    def test_no_selection_runs_as_it_always_did(self, app_with_mock, simple_story_path, tmp_path):
+        for nothing in (None, []):
+            result = asyncio.run(
+                app_with_mock.process_book(
+                    file_path=simple_story_path,
+                    transform_type="gender_swap",
+                    output_path=str(tmp_path / "out.json"),
+                    selected_characters=nothing,
+                )
+            )
+            assert result.get("error") != __import__("src.app", fromlist=["x"]).SELECTION_IS_OFF
+
+    def test_the_command_line_says_why_and_exits_as_no_book(self, monkeypatch, tmp_path, capsys):
+        from src.app import SELECTION_IS_OFF
+
+        seen = {}
+
+        class _Refusing(_App):
+            async def process_book(self, **kwargs):
+                seen.update(kwargs)
+                return {"success": False, "error": SELECTION_IS_OFF}
+
+        monkeypatch.setattr(regender_cli, "Application", _Refusing)
+        args = _Args(
+            input="book.txt",
+            output=str(tmp_path / "gender_swap.json"),
+            transform_type="gender_swap",
+            characters="Elizabeth Bennet, Jane Bennet",
+        )
+        with pytest.raises(SystemExit) as stopped:
+            asyncio.run(regender_cli.process_book(args))
+        assert stopped.value.code == 1
+        assert seen["selected_characters"] == ["Elizabeth Bennet", "Jane Bennet"]
+        shown = capsys.readouterr().out
+        assert "switched off in this version" in shown
+        assert "Selective transformation for" not in shown, "it announced what it would not do"
+
+    def test_the_help_does_not_offer_it(self, capsys):
+        import subprocess
+        import sys
+
+        shown = subprocess.run(
+            [sys.executable, "regender_cli.py", "--help"], capture_output=True, text=True
+        ).stdout
+        assert "Switched off in this version" in " ".join(shown.split())
+        assert "Dr. Jekyll" not in shown
