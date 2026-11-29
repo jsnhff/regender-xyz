@@ -3747,9 +3747,11 @@ class RegenderTUI(App):
         self._show_title_item()
 
     @staticmethod
-    def _title_summary(name: str, opens: str, wedding) -> str:
+    def _title_summary(name: str, opens: str, wedding, ends=None) -> str:
         """One man's titles across the book, in a line."""
         surname = name.split(" ", 1)[1] if " " in name else name
+        if opens == "married" and ends:
+            return f"Mrs. {surname} until chapter {ends[0]}, then Miss {surname}"
         if opens == "married":
             return f"Mrs. {surname} throughout"
         if wedding:
@@ -3775,38 +3777,86 @@ class RegenderTUI(App):
             f"  [#e5c07b]{state.name}[/]   "
             f"[#ffffff]{self._title_summary(state.name, state.opens, state.wedding)}[/]"
         )
-        # What the reading rests on, and the line of the book it came from.
-        # Wrapped, not cut: half a reason is no reason, and the quotation is
-        # the one thing here a person can check against their own memory.
-        for line in _wrap(state.reason, 70):
-            self.print(f"    [#aaaaaa]{line}[/]")
+        # Everything a person needs to judge the reading, not only the
+        # reading: what was counted and concluded, who the other person is,
+        # the way this kind of reading goes wrong, and the line of the book it
+        # rests on. Wrapped, never cut: half a reason is no reason.
+        self.print("")
+        self._say_labelled("Why", state.why)
+        who = self._who_she_is(state)
+        if who:
+            self._say_labelled("Who", who)
+        if state.unless:
+            self._say_labelled("Unless", state.unless)
         if state.evidence:
-            for line in _wrap(f'"\u2026{state.evidence}\u2026"', 70):
-                self.print(f"    [#666666]{line}[/]")
-        # Enter keeps what the book appears to say. The other three are the
-        # ways it can be wrong: she is his mother, the "Mrs." was said before
-        # the wedding, or his wife is never called by his surname.
+            where = f"chapter {state.first_mrs[0]}: " if state.first_mrs else ""
+            self._say_labelled("Where", f'{where}"\u2026{state.evidence}\u2026"', "#666666")
+        # Enter keeps what the book appears to say. The others are every way
+        # it can stand instead, named by what the book will print, with the
+        # cause beside it. A title can go either way: a marriage made during
+        # the book, or one ended.
         self._ask_answers(
             options=(
                 ("Yes", "keep it"),
-                ("Married from the start", f"Mrs. {surname} throughout"),
-                ("Never marries", f"Miss {surname} throughout"),
-                ("Marries in another chapter", "type which"),
+                (f"Mrs. {surname} throughout", "married when the book opens"),
+                (f"Miss {surname} throughout", "never marries"),
+                (f"Miss, then Mrs. {surname}", "marries during the book"),
+                (f"Mrs., then Miss {surname}", "a marriage ends during the book"),
             ),
             verbs=("back", "rest"),
         )
         self.status_text = f"Titles {position}"
         self._accept_input()
 
+    def _say_labelled(self, label: str, text: str, colour: str = "#aaaaaa") -> None:
+        """One labelled, wrapped block under a title question."""
+        from rich.markup import escape
+
+        # Escaped: this is the book's text and the cast's, and a "[sic]" or a
+        # stage direction in square brackets is not a colour.
+        for i, line in enumerate(_wrap(text, 62)):
+            head = f"{label:<8}" if i == 0 else " " * 8
+            self.print(f"    [#666666]{head}[/][{colour}]{escape(line)}[/]")
+
+    def _who_she_is(self, state) -> str:
+        """The woman the verdict turns on: who the cast says she is, and her new name.
+
+        A swap gives him her title and her his, so the two names can cross.
+        Saying so is what lets a person tell a wife from a mother.
+        """
+        surname = state.surname
+        if not state.mrs_in_cast:
+            if state.mrs_mentions:
+                return f"No Mrs. {surname} in the cast; only the book says so."
+            return ""
+        she = state.mrs_in_cast
+        said = (state.mrs_described or "").rstrip(". ")
+        if len(said) > 120:
+            said = said[:117].rsplit(" ", 1)[0] + "\u2026"
+        # Under her own name when the cast has her as "Mrs. S", and under the
+        # name it files her by when it does not: "which Mrs. Darcy" is
+        # answered by "Elizabeth Bennet", not by "Mrs. Darcy" again.
+        lead = f"{she} is in the cast" if she == f"Mrs. {surname}" else f"In the cast she is {she}"
+        parts = [lead + (f": {said}." if said else ".")]
+        finished = (self._name_plan or {}).get("finished_map") or {}
+        becomes = finished.get(she)
+        if not becomes and she.startswith("Mrs. "):
+            # No entry of her own: the swap's own rule turns every Mrs. to Mr.
+            becomes = "Mr. " + she[len("Mrs. ") :]
+        if becomes:
+            crossed = " He takes her title and she takes his." if becomes == state.name else ""
+            parts.append(f"In the swap she becomes {becomes}.{crossed}")
+        return " ".join(parts)
+
     def _handle_title_review_input(self, value: str) -> None:
-        """Enter keeps it, 2-4 rule otherwise, b goes back, s keeps the rest."""
+        """Enter keeps it, 2-5 rule otherwise, b goes back, s keeps the rest."""
         answer = value.strip().lower()
         if self._title_idx >= len(self._title_items):
             return  # the last one was answered; a stray keystroke rules on nobody
         state = self._title_items[self._title_idx]
 
         if self._title_chapter_mode:
-            self._title_chapter_mode = False
+            kind, self._title_chapter_mode = self._title_chapter_mode, False
             if answer in ("", "b", "back"):
                 # Changed their mind. Any other answer re-asked for a chapter,
                 # so the only way out of this prompt was to make one up.
@@ -3815,9 +3865,12 @@ class RegenderTUI(App):
             last = self._last_chapter()
             if not answer.isdigit() or not 1 <= int(answer) <= last:
                 self.print(f"  [#666666]Enter a chapter from 1 to {last}[/]")
-                self._title_chapter_mode = True
+                self._title_chapter_mode = kind
                 return
-            self._rule_title(state, "unmarried", [int(answer), 0])
+            if kind == "ends":
+                self._rule_title(state, "married", None, ends=[int(answer), 0])
+            else:
+                self._rule_title(state, "unmarried", [int(answer), 0])
             return
 
         if answer in ("b", "back"):
@@ -3839,17 +3892,26 @@ class RegenderTUI(App):
             self._rule_title(state, "married", None)
         elif answer == "3":
             self._rule_title(state, "unmarried", None)
-        elif answer == "4":
-            self._title_chapter_mode = True
-            self.print("  [#aaaaaa]Which chapter is he married from? (Enter to go back)[/]")
+        elif answer in ("4", "5"):
+            # Which of the two it is, carried to the answer: the chapter means
+            # a wedding for one and the end of a marriage for the other.
+            self._title_chapter_mode = "wedding" if answer == "4" else "ends"
+            title = "Mrs." if answer == "4" else "Miss"
+            self.print(
+                f"  [#aaaaaa]From which chapter is it {title} {state.surname}? "
+                "(Enter to go back)[/]"
+            )
             self.set_prompt(">  ")
         else:
-            self._reject(4, "back", "rest")
+            self._reject(5, "back", "rest")
 
-    def _rule_title(self, state, opens: str, wedding) -> None:
+    def _rule_title(self, state, opens: str, wedding, ends=None) -> None:
         """Record one ruling, say what it means, and move on."""
-        self._title_rulings[state.name] = {"opens": opens, "wedding": wedding}
-        summary = self._title_summary(state.name, opens, wedding)
+        ruling = {"opens": opens, "wedding": wedding}
+        if ends:
+            ruling["ends"] = ends
+        self._title_rulings[state.name] = ruling
+        summary = self._title_summary(state.name, opens, wedding, ends)
         self.print(f"  [#98c379]✓[/] [#aaaaaa]{state.name}: {summary}[/]")
         self._title_idx += 1
         self._show_title_item()

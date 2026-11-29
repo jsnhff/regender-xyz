@@ -20,7 +20,12 @@ import pytest
 
 from src.cli.tui import RegenderTUI
 from src.models.character import Character, CharacterAnalysis, Gender
-from src.services.character_state import MaritalState, marital_states, with_rulings
+from src.services.character_state import (
+    MaritalState,
+    changes_from,
+    marital_states,
+    with_rulings,
+)
 
 
 def man(name, *titles):
@@ -576,7 +581,7 @@ class TestAnswering:
     def test_anything_else_is_turned_away_in_the_usual_words(self, asked):
         asked._handle_title_review_input("maybe")
         assert asked._title_idx == 0
-        assert "Enter 1-4, b, s" in text(asked)
+        assert "Enter 1-5, b, s" in text(asked)
 
     def test_the_rulings_are_laid_over_the_plan_without_a_model(self, asked):
         asked._handle_title_review_input("2")
@@ -684,3 +689,233 @@ class TestOnALiveScreen:
             app._handle_title_review_input("")
             await pilot.pause()
             assert started == [True]
+
+
+# --------------------------------------------------------------------------- #
+# What a person needs in order to judge a verdict
+# --------------------------------------------------------------------------- #
+
+
+class TestTheVerdictSaysWhy:
+    """The verdict alone asked for trust. What was counted lets it be checked."""
+
+    @pytest.fixture
+    def states(self):
+        return marital_states(BOOK, CAST)
+
+    def test_a_wedding_says_what_was_counted(self, states):
+        why = states["Mr. Collins"].why
+        assert "names Mr. Collins 30 times" in why
+        assert 'first prints "Mrs. Collins", in chapter 28' in why
+        assert "single until then" in why
+
+    def test_a_couple_says_how_soon_she_appears(self, states):
+        bennet = states["Mr. Bennet"]
+        assert bennet.basis == "wife_from_the_start"
+        assert 'prints "Mrs. Bennet" once, first in chapter 29' in bennet.why
+        assert "when Mr. Bennet has been named 15 times" in bennet.why
+        assert "the cast lists her" in bennet.why
+
+    def test_each_says_how_it_usually_goes_wrong(self, states):
+        assert "his mother or another man's wife" in states["Mr. Bennet"].unless
+        assert "before the wedding itself" in states["Mr. Collins"].unless
+
+    def test_another_mans_wife_says_how_rarely_she_is_named(self):
+        chapters = {n: ["Mr. Knightley came."] for n in range(1, 31)}
+        chapters[31] = ["Mrs. Knightley wrote."]
+        chapters.update({n: ["Mr. Knightley came."] for n in range(32, 72)})
+        state = marital_states(book(chapters), [man("Mr. Knightley", "Mr.")])["Mr. Knightley"]
+        assert (state.opens, state.wedding, state.basis) == (
+            "unmarried",
+            None,
+            "someone_elses_wife",
+        )
+        assert '"Mrs. Knightley" is printed once, against 40 times for him' in state.why
+        assert "she is his wife after all" in state.unless
+
+    def test_a_cast_that_is_the_only_witness_says_so(self):
+        cast = [man("Mr. Rivers", "Mr."), woman("Mrs. Rivers", "Mrs.")]
+        state = marital_states(book({1: ["Mr. Rivers read."] * 6}), cast)["Mr. Rivers"]
+        assert state.basis == "cast_only"
+        assert 'never prints "Mrs. Rivers", but the cast lists one' in state.why
+
+    def test_a_ruled_verdict_says_who_settled_it(self, states):
+        ruled = with_rulings(states, {"Mr. Bennet": {"opens": "unmarried", "wedding": None}})
+        assert ruled["Mr. Bennet"].why == "settled by the reader"
+        assert ruled["Mr. Bennet"].unless == ""
+
+
+class TestTheVerdictSaysWho:
+    """ "The cast records a Mrs. of this name": which one, and who is she?"""
+
+    def test_she_is_named_and_described_as_the_cast_has_her(self):
+        cast = [
+            man("Mr. Bennet", "Mr."),
+            Character(
+                name="Mrs. Bennet",
+                gender=Gender.FEMALE,
+                pronouns={},
+                titles=["Mrs."],
+                description="Mr. Bennet's wife, set on marrying off her daughters.",
+            ),
+        ]
+        state = marital_states(BOOK, cast)["Mr. Bennet"]
+        assert state.mrs_in_cast == "Mrs. Bennet"
+        assert state.mrs_described.startswith("Mr. Bennet's wife")
+
+    def test_a_woman_filed_under_another_name_is_found_by_what_she_is_called(self):
+        chapters = {n: ["Mr. Darcy bowed."] for n in range(1, 26)}
+        chapters[61] = ["They visited Mrs. Darcy."]
+        lizzy = woman("Elizabeth Bennet", "Miss")
+        lizzy.aliases = ["Lizzy", "Mrs. Darcy"]
+        state = marital_states(book(chapters), [man("Mr. Darcy", "Mr."), lizzy])["Mr. Darcy"]
+        assert state.mrs_in_cast == "Elizabeth Bennet"
+
+    def test_knowing_who_she_is_changes_no_verdict(self):
+        """She is the answer to "which Mrs. Darcy", and decides nothing."""
+        chapters = {n: ["Mr. Darcy bowed."] for n in range(1, 26)}
+        chapters[61] = ["They visited Mrs. Darcy."]
+        lizzy = woman("Elizabeth Bennet", "Miss")
+        lizzy.aliases = ["Mrs. Darcy"]
+        darcy = man("Mr. Darcy", "Mr.")
+        with_her = marital_states(book(chapters), [darcy, lizzy])["Mr. Darcy"]
+        without = marital_states(book(chapters), [darcy, woman("Elizabeth Bennet", "Miss")])[
+            "Mr. Darcy"
+        ]
+        assert (with_her.opens, with_her.wedding, with_her.reason, with_her.wife_in_cast) == (
+            without.opens,
+            without.wedding,
+            without.reason,
+            without.wife_in_cast,
+        )
+
+
+class TestAMarriageCanEnd:
+    """A title changes for more reasons than a wedding, and in both directions."""
+
+    @pytest.fixture
+    def states(self):
+        return marital_states(BOOK, CAST)
+
+    ENDS = {"Mr. Bennet": {"opens": "married", "wedding": None, "ends": [20, 0]}}
+
+    def test_a_ruling_ends_it(self, states):
+        ruled = with_rulings(states, self.ENDS)["Mr. Bennet"]
+        assert (ruled.opens, ruled.wedding, ruled.ends) == ("married", None, (20, 0))
+
+    def test_only_a_marriage_that_exists_can_end(self, states):
+        ruling = {"Mr. Bennet": {"opens": "unmarried", "wedding": None, "ends": [20, 0]}}
+        assert with_rulings(states, ruling)["Mr. Bennet"].ends is None
+
+    def test_it_is_a_change_like_a_wedding_the_other_way(self, states):
+        changes = changes_from(with_rulings(states, self.ENDS))
+        (ended,) = [c for c in changes if c.character == "Mr. Bennet"]
+        assert (ended.becomes, ended.chapter, ended.paragraph) == ("unmarried", 20, 0)
+
+    def test_the_title_goes_back_from_that_chapter(self, backend):
+        plan = plan_for(backend)
+        cast = CharacterAnalysis(book_id="t", characters=CAST)
+        ruled = backend.finish_name_plan(plan, cast, self.ENDS)
+        assert ruled["name_map"]["Mr. Bennet"] == "Mrs. Bennet"
+        assert (20, 0, {"Mr. Bennet": "Miss Bennet"}) in ruled["title_timeline"]
+        recorded = {s["name"]: s for s in ruled["report"]["marital_states"]}
+        assert recorded["Mr. Bennet"]["ends"] == [20, 0]
+
+    def test_the_transform_applies_it_at_that_chapter(self, backend):
+        from src.services.transform_service import TransformService
+
+        plan = plan_for(backend)
+        cast = CharacterAnalysis(book_id="t", characters=CAST)
+        ruled = backend.finish_name_plan(plan, cast, self.ENDS)
+        service = TransformService.__new__(TransformService)
+        service.set_title_timeline(ruled["title_timeline"])
+        before = service._name_map_at(19, 0, ruled["name_map"])
+        after = service._name_map_at(20, 0, ruled["name_map"])
+        assert (before["Mr. Bennet"], after["Mr. Bennet"]) == ("Mrs. Bennet", "Miss Bennet")
+
+    def test_nothing_ends_unless_someone_says_so(self, states):
+        assert all(state.ends is None for state in states.values())
+        assert all(c.becomes == "married" for c in changes_from(states))
+
+
+class TestTheQuestionInformsTheAnswer:
+    """The screen, with the real verdicts under it."""
+
+    @pytest.fixture
+    def asked(self, tui):
+        tui._name_plan["marital_states"] = marital_states(BOOK, CAST)
+        tui._start_title_review()
+        return tui
+
+    def test_it_says_why_who_unless_and_where(self, asked):
+        shown = text(asked)
+        for label in ("Why", "Unless", "Where"):
+            assert f"    {label}" in shown, label
+        assert "names Mr. Collins 30 times" in shown
+        assert 'chapter 28: "' in shown
+
+    def test_it_says_who_she_is_and_what_she_becomes(self, asked):
+        asked._lines.clear()
+        asked._handle_title_review_input("")
+        shown = " ".join(text(asked).split())
+        assert "Who Mrs. Bennet is in the cast." in shown
+        assert "In the swap she becomes Mr. Bennet." in shown
+        assert "He takes her title and she takes his." in shown
+
+    def test_a_woman_with_a_name_of_her_own_keeps_it(self, tui):
+        charlotte = woman("Charlotte Collins", "Mrs.")
+        charlotte.description = "Elizabeth's friend, formerly Charlotte Lucas."
+        tui._name_plan["marital_states"] = marital_states(BOOK, [*CAST, charlotte])
+        tui._name_plan["finished_map"] = {"Charlotte Collins": "Cecil Collins"}
+        tui._start_title_review()
+        shown = " ".join(text(tui).split())
+        assert "In the cast she is Charlotte Collins: Elizabeth's friend" in shown
+        assert "In the swap she becomes Cecil Collins." in shown
+        assert "takes her title" not in shown
+
+    def test_the_answers_are_named_by_what_the_book_will_print(self, asked):
+        shown = text(asked)
+        for answer in (
+            "Mrs. Collins throughout",
+            "Miss Collins throughout",
+            "Miss, then Mrs. Collins",
+            "Mrs., then Miss Collins",
+        ):
+            assert answer in shown, answer
+        assert "a marriage ends during the book" in shown
+
+    def test_five_asks_which_chapter_and_ends_the_marriage(self, asked):
+        asked._handle_title_review_input("5")
+        assert "From which chapter is it Miss Collins?" in text(asked)
+        assert asked._title_idx == 0, "moved on before the chapter was given"
+        asked._handle_title_review_input("40")
+        assert asked._title_rulings == {
+            "Mr. Collins": {"opens": "married", "wedding": None, "ends": [40, 0]}
+        }
+        assert "Mr. Collins: Mrs. Collins until chapter 40, then Miss Collins" in text(asked)
+
+    def test_four_still_marries_him(self, asked):
+        asked._handle_title_review_input("4")
+        assert "From which chapter is it Mrs. Collins?" in text(asked)
+        asked._handle_title_review_input("22")
+        assert asked._title_rulings == {"Mr. Collins": {"opens": "unmarried", "wedding": [22, 0]}}
+
+    def test_a_wrong_chapter_asks_again_about_the_same_thing(self, asked):
+        asked._handle_title_review_input("5")
+        asked._handle_title_review_input("900")
+        asked._handle_title_review_input("40")
+        assert asked._title_rulings["Mr. Collins"].get("ends") == [40, 0]
+
+    def test_that_prompt_can_be_left_too(self, asked):
+        asked._handle_title_review_input("5")
+        asked._handle_title_review_input("")
+        assert asked._title_rulings == {} and asked._title_chapter_mode is False
+
+    def test_square_brackets_in_the_book_are_not_taken_for_colours(self, tui):
+        bracketed = woman("Mrs. Bennet", "Mrs.")
+        bracketed.description = "Mr. Bennet's wife [sic], of Longbourn."
+        cast = [c for c in CAST if c.name != "Mrs. Bennet"] + [bracketed]
+        tui._name_plan["marital_states"] = marital_states(BOOK, cast)
+        tui._start_title_review()
+        tui._handle_title_review_input("")
+        assert any("\\[sic]" in line for line in tui._lines)

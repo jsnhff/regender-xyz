@@ -172,6 +172,10 @@ def _is_recorded_as_mrs(char: Any) -> bool:
     return _MARRIED_TITLE in {t.rstrip(".") for t in (getattr(char, "titles", None) or [])}
 
 
+def _times(n: int) -> str:
+    return "once" if n == 1 else "twice" if n == 2 else f"{n} times"
+
+
 @dataclass(frozen=True)
 class MaritalState:
     """What the book and the cast say about one "Mr. Surname", and the verdict."""
@@ -184,6 +188,92 @@ class MaritalState:
     before_first_mrs: int  # how many of those come before the first "Mrs. S"
     wife_in_cast: bool
     reason: str
+    # What a person needs in order to agree or disagree, beyond the verdict.
+    # Which of the cases in marital_states decided it:
+    basis: str = ""
+    first_mrs: tuple[int, int] | None = None  # where the book first prints "Mrs. S"
+    mrs_mentions: int = 0  # times the book prints "Mrs. S"
+    mrs_in_cast: str = ""  # the cast member recorded as a Mrs. of his surname
+    mrs_described: str = ""  # and what the cast says of her
+    # Where a marriage ends: "Mrs." until then, "Miss" after. The book is
+    # never read for this; only a person's ruling sets it.
+    ends: tuple[int, int] | None = None
+
+    @property
+    def surname(self) -> str:
+        return self.name.split(" ", 1)[1] if " " in self.name else self.name
+
+    @property
+    def why(self) -> str:
+        """The reasoning behind the verdict, in sentences, with its numbers.
+
+        ``reason`` is the label that goes in the report. This is what goes in
+        front of a person who has to decide whether the verdict is right, so
+        it says what was counted and what was concluded from the count.
+        """
+        s, before, hers = self.surname, self.before_first_mrs, self.mrs_mentions
+        chapter = self.first_mrs[0] if self.first_mrs else None
+        times = _times
+        if self.basis == "named_often_first":
+            return (
+                f'The book names Mr. {s} {times(before)} before it first prints "Mrs. {s}", '
+                f"in chapter {chapter}. A married man is not named that often without his "
+                "wife, so he reads as single until then."
+            )
+        if self.basis == "wife_from_the_start":
+            so_far = (
+                f"before Mr. {s} is named at all"
+                if before == 0
+                else f"when Mr. {s} has been named {times(before)}"
+            )
+            return (
+                f'The book prints "Mrs. {s}" {times(hers)}, first in chapter {chapter}, '
+                f"{so_far}. She appears almost as soon as he does and the cast lists "
+                "her, so they read as married when the book opens."
+            )
+        if self.basis == "cast_only":
+            return (
+                f'The book never prints "Mrs. {s}", but the cast lists one, so he is '
+                "taken as married."
+            )
+        if self.basis == "first_mrs_is_wedding":
+            return (
+                f'The cast lists no Mrs. {s}. The book first prints "Mrs. {s}" in chapter '
+                f"{chapter}, after naming him {times(before)}, and that is taken as his wedding."
+            )
+        if self.basis == "mrs_before_him":
+            return (
+                f'"Mrs. {s}" is printed before Mr. {s} is ever named, and the cast does '
+                "not list her. She reads as someone else, so he is taken as unmarried."
+            )
+        if self.basis == "someone_elses_wife":
+            after = self.mentions - before
+            return (
+                f'"Mrs. {s}" is printed {times(hers)}, against {times(after)} for him '
+                "afterwards. A man's own wife is named more often than that, so she reads "
+                "as someone else's."
+            )
+        return self.reason
+
+    @property
+    def unless(self) -> str:
+        """The way this verdict is usually wrong, when it is. Reads after "Unless".
+
+        Each case has a known failure, found by running real casts of six
+        novels through it. Saying which one applies is more use than the
+        verdict alone: it tells a person what to check their memory for.
+        """
+        s = self.surname
+        if self.basis in ("wife_from_the_start", "cast_only"):
+            return f"she is his mother or another man's wife: then he is Miss {s}."
+        if self.basis in ("named_often_first", "first_mrs_is_wedding"):
+            return (
+                f'"Mrs. {s}" is said before the wedding itself, or of another '
+                "man's wife: then give the real chapter, or Miss throughout."
+            )
+        if self.basis in ("mrs_before_him", "someone_elses_wife"):
+            return f"she is his wife after all: then he is Mrs. {s}."
+        return ""
 
     @property
     def worth_a_look(self) -> bool:
@@ -212,6 +302,9 @@ class MaritalState:
             "mr_mentions_before_first_mrs": self.before_first_mrs,
             "wife_in_cast": self.wife_in_cast,
             "reason": self.reason,
+            "ends": list(self.ends) if self.ends else None,
+            "mrs_mentions": self.mrs_mentions,
+            "mrs_in_cast": self.mrs_in_cast,
         }
 
 
@@ -224,6 +317,11 @@ def with_rulings(
     paragraph] | None}`` for one "Mr. Surname". It replaces the verdict whole:
     a person who has read the book outranks a count of how often it says
     "Mrs.".
+
+    A man who opens married may also carry ``"ends": [chapter, paragraph]``,
+    the point a marriage ends and the title goes back: a divorce, an
+    annulment, a woman taking her own name again. The book is never read for
+    that, so a ruling is the only way it is set.
     """
     ruled = dict(states)
     for name, ruling in (rulings or {}).items():
@@ -232,28 +330,39 @@ def with_rulings(
             continue
         wedding = ruling.get("wedding")
         wedding = (int(wedding[0]), int(wedding[1])) if wedding else None
+        ends = None
         if ruling["opens"] == "married":
             wedding = None  # already married; there is no later wedding to mark
+            ends = ruling.get("ends")
+            ends = (int(ends[0]), int(ends[1])) if ends else None
         ruled[name] = replace(
-            state, opens=ruling["opens"], wedding=wedding, reason="settled by the reader"
+            state,
+            opens=ruling["opens"],
+            wedding=wedding,
+            ends=ends,
+            reason="settled by the reader",
+            basis="reader",
         )
     return ruled
 
 
 def changes_from(states: dict[str, MaritalState]) -> list[StateChange]:
-    """The weddings in a set of verdicts, as changes the timeline can apply."""
-    return [
-        StateChange(
-            character=state.name,
-            kind="marital",
-            becomes="married",
-            chapter=state.wedding[0],
-            paragraph=state.wedding[1],
-            evidence=state.evidence,
-        )
-        for state in states.values()
-        if state.wedding
-    ]
+    """The weddings, and the marriages ended, as changes the timeline can apply."""
+    changes = []
+    for state in states.values():
+        for point, becomes in ((state.wedding, "married"), (state.ends, "unmarried")):
+            if point:
+                changes.append(
+                    StateChange(
+                        character=state.name,
+                        kind="marital",
+                        becomes=becomes,
+                        chapter=point[0],
+                        paragraph=point[1],
+                        evidence=state.evidence,
+                    )
+                )
+    return changes
 
 
 def marital_states(book: dict | None, characters: Iterable[Any]) -> dict[str, MaritalState]:
@@ -283,16 +392,30 @@ def marital_states(book: dict | None, characters: Iterable[Any]) -> dict[str, Ma
     men: dict[str, list] = {}
     wives: set[str] = set()
     named_mrs: set[str] = set()
+    # Who she is, for the person asked to judge the verdict. Never consulted
+    # in reaching it. One named "Mrs. S" outright is preferred to one who only
+    # has "Mrs." among her titles.
+    the_mrs: dict[str, Any] = {}
     for char in cast:
         surname = _family_name(char)
         if not surname:
             continue
         if _is_recorded_as_mrs(char):
             wives.add(surname)
+            the_mrs.setdefault(surname, char)
             if _tokens(char)[0].rstrip(".") == _MARRIED_TITLE:
                 named_mrs.add(surname)
+                the_mrs[surname] = char
         elif _is_a_man(char):
             men.setdefault(surname, []).append(char)
+    # And a woman the cast files under another name but also calls "Mrs. S":
+    # Elizabeth Bennet, alias Mrs. Darcy. She decides nothing either; she is
+    # only the answer to "which Mrs. Darcy?".
+    for char in cast:
+        for alias in getattr(char, "aliases", None) or []:
+            words = str(alias).split()
+            if len(words) == 2 and words[0].rstrip(".") == _MARRIED_TITLE:
+                the_mrs.setdefault(words[1], char)
 
     if book is None:
         return {
@@ -361,6 +484,7 @@ def marital_states(book: dict | None, characters: Iterable[Any]) -> dict[str, Ma
             # the book opens and never named in it, and a widow is still Mrs.
             wife = surname in named_mrs
             opens = "married" if wife else "unmarried"
+            basis = "cast_only" if wife else "nothing_to_mistake"
             reason = (
                 'the cast names a "Mrs." of this surname'
                 if wife
@@ -368,15 +492,19 @@ def marital_states(book: dict | None, characters: Iterable[Any]) -> dict[str, Ma
             )
         elif before >= _SINGLE_LIFE:
             opens, wedding = "unmarried", point
+            basis = "named_often_first"
             reason = f"named {before} times before the first Mrs. of this name: single until then"
         elif wife:
             opens = "married"
+            basis = "wife_from_the_start"
             reason = "the cast records a Mrs. of this name, and the book prints her early"
         elif mentions and point > mentions[0]:
             opens, wedding = "unmarried", point
+            basis = "first_mrs_is_wedding"
             reason = "no Mrs. of this name in the cast; the first one printed is his wedding"
         else:
             opens = "unmarried"
+            basis = "mrs_before_him"
             reason = "a Mrs. of this name is printed before him and the cast does not know her"
 
         # A wedding is a strong claim, and one more thing can undo it: the Mrs.
@@ -388,6 +516,7 @@ def marital_states(book: dict | None, characters: Iterable[Any]) -> dict[str, Ma
         hers = mrs_count.get(surname, 0)
         if wedding and after > hers * _SINGLE_LIFE:
             wedding = None
+            basis = "someone_elses_wife"
             reason = (
                 f"a Mrs. of this name is printed {hers} time(s) against {after} of him "
                 "afterwards: someone else's wife, not his"
@@ -403,6 +532,11 @@ def marital_states(book: dict | None, characters: Iterable[Any]) -> dict[str, Ma
             before_first_mrs=before,
             wife_in_cast=wife,
             reason=reason,
+            basis=basis,
+            first_mrs=point,
+            mrs_mentions=hers,
+            mrs_in_cast=getattr(the_mrs.get(surname), "name", "") or "",
+            mrs_described=(getattr(the_mrs.get(surname), "description", "") or "").strip(),
         )
     return states
 
